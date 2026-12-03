@@ -392,6 +392,7 @@ impl BaseDocument {
                         font_ctx_mut,
                         &mut layout,
                         self.viewport.scale(),
+                        1.0,
                         task.node_id,
                     );
 
