@@ -21,12 +21,18 @@ use crate::{
     stylo_to_parley,
 };
 
+/// Build the Parley layout of an inline formatting context into `text_layout`.
+///
+/// `scale` is the display scale (layout units per CSS px). `font_scale` multiplies the size of
+/// the text in CSS px (see [`stylo_to_parley::style_scaled`]). Inline boxes are rebuilt with no
+/// size, and the text indent is reset.
 pub(crate) fn build_inline_layout_into(
     nodes: &crate::NodeTree,
     layout_ctx: &mut LayoutContext<TextBrush>,
     font_ctx: &mut FontContext,
     text_layout: &mut TextLayout,
     scale: f32,
+    font_scale: f32,
     inline_context_root_node_id: NodeId,
 ) {
     // Get the inline context's root node's text styles
@@ -39,7 +45,7 @@ pub(crate) fn build_inline_layout_into(
 
     let parley_style = root_node_style
         .as_ref()
-        .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
+        .map(|s| stylo_to_parley::style_scaled(inline_context_root_node_id, s, font_scale))
         .unwrap_or_else(|| parley::TextStyle {
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
@@ -94,6 +100,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             before_id,
             &text_transform,
+            font_scale,
         );
     }
     for child_id in root_node.children.iter().copied() {
@@ -103,6 +110,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             child_id,
             &text_transform,
+            font_scale,
         );
     }
     if let Some(after_id) = root_node.after() {
@@ -112,6 +120,7 @@ pub(crate) fn build_inline_layout_into(
             nodes,
             after_id,
             &text_transform,
+            font_scale,
         );
     }
 
@@ -124,6 +133,7 @@ pub(crate) fn build_inline_layout_into(
         nodes: &crate::NodeTree,
         node_id: NodeId,
         parent_text_transform: &CaseTransform,
+        font_scale: f32,
     ) {
         let node = &nodes[node_id];
 
@@ -186,6 +196,7 @@ pub(crate) fn build_inline_layout_into(
                                 nodes,
                                 child_id,
                                 &text_transform,
+                                font_scale,
                             );
                         }
                         builder.pop_style_span();
@@ -226,7 +237,7 @@ pub(crate) fn build_inline_layout_into(
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             let style = node
                                 .primary_styles()
-                                .map(|s| stylo_to_parley::style(node.id, &s))
+                                .map(|s| stylo_to_parley::style_scaled(node.id, &s, font_scale))
                                 .unwrap_or_else(|| parley::TextStyle {
                                     white_space_collapse: WhiteSpaceCollapse::Collapse,
                                     ..Default::default()
@@ -241,6 +252,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     before_id,
                                     &text_transform,
+                                    font_scale,
                                 );
                             }
 
@@ -251,6 +263,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     child_id,
                                     &text_transform,
+                                    font_scale,
                                 );
                             }
                             if let Some(after_id) = node.after() {
@@ -260,6 +273,7 @@ pub(crate) fn build_inline_layout_into(
                                     nodes,
                                     after_id,
                                     &text_transform,
+                                    font_scale,
                                 );
                             }
 
