@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>--text-shrink</title>
+<style>
+  body { font-family: sans-serif; font-size: 16px; margin: 16px; background: #fff; color: #222; }
+  .row { display: flex; align-items: center; gap: 12px; margin: 0 0 10px; }
+  .label { width: 230px; flex: none; font: 12px monospace; color: #777; }
+  .box { width: 220px; border: 1px solid #bbb; padding: 2px 4px; white-space: nowrap; }
+  .ib { display: inline-block; width: 40px; height: 12px; background: #4a90e2; }
+  .cells { display: flex; gap: 8px; }
+  .cell { width: 110px; height: 110px; display: flex; flex-direction: column; align-items: center; justify-content: space-evenly; background: #111; color: #fff; border-radius: 12px; --text-shrink: 10px ellipsis; }
+  .cell .caption { font-size: 11px; color: #999; white-space: nowrap; }
+  .cell .hero { font-size: 40px; font-weight: 700; white-space: nowrap; }
+  .cell .unit { font-size: 0.45em; color: #999; }
+</style>
+</head>
+<body>
+  <div class="row"><span class="label">--text-shrink: 8px</span><div class="box" style="--text-shrink: 8px">The quick brown fox jumps over the lazy dog</div></div>
+  <div class="row"><span class="label">fits: unchanged</span><div class="box" style="--text-shrink: 8px">Short text fits</div></div>
+  <div class="row"><span class="label">--text-shrink: 12px (minimum)</span><div class="box" style="--text-shrink: 12px">The quick brown fox jumps over the lazy dog, twice over</div></div>
+  <div class="row"><span class="label">--text-shrink: 12px ellipsis</span><div class="box" style="--text-shrink: 12px ellipsis">The quick brown fox jumps over the lazy dog, twice over</div></div>
+  <div class="row"><span class="label">--text-shrink: 50%</span><div class="box" style="--text-shrink: 50%">The quick brown fox jumps over the lazy dog</div></div>
+  <div class="row"><span class="label">inherited, child: none</span><div style="--text-shrink: 8px"><div class="box" style="--text-shrink: none">The quick brown fox jumps over the lazy dog</div></div></div>
+  <div class="row"><span class="label">letter-spacing: 4px</span><div class="box" style="--text-shrink: 8px; letter-spacing: 4px">The quick brown fox jumps</div></div>
+  <div class="row"><span class="label">30px span in 16px block</span><div class="box" style="--text-shrink: 8px">Small <span style="font-size: 30px">LARGE TEXT HERE</span></div></div>
+  <div class="row"><span class="label">inline-block keeps its size</span><div class="box" style="--text-shrink: 8px">Text before the box <span class="ib"></span> and after it</div></div>
+  <div class="row"><span class="label">rtl, 8px ellipsis</span><div class="box" style="--text-shrink: 8px ellipsis; direction: rtl">שלום עולם, זהו טקסט ארוך מאוד שחורג מהקופסה</div></div>
+  <div class="row"><span class="label">long word, wrapping text</span><div class="box" style="--text-shrink: 8px; white-space: normal">A pneumonoultramicroscopicsilicovolcanoconiosis case</div></div>
+  <div class="row"><span class="label">flex column, centred items<br>--text-shrink: 10px ellipsis</span>
+    <div class="cells">
+      <div class="cell"><div class="caption">Kitchen</div><div class="hero">On</div></div>
+      <div class="cell"><div class="caption">Living room</div><div class="hero">unavailable</div></div>
+      <div class="cell"><div class="caption">Power</div><div class="hero">12345.6<span class="unit">kWh</span></div></div>
+      <div class="cell"><div class="caption">Front door</div><div class="hero">Left open since yesterday evening</div></div>
+    </div>
+  </div>
+</body>
+</html>
