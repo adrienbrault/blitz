@@ -40,6 +40,16 @@ pub struct TextLayout {
     /// Lines truncated by `text-overflow`, computed after line breaking and consumed by the
     /// painter. `None` when no line needs a marker.
     pub overflow: Option<Box<crate::text_overflow::TextOverflowLayout<TextBrush>>>,
+    /// The factor `--text-shrink` scaled the text of `layout` by, or `None` when it is at its
+    /// natural size.
+    pub font_scale: Option<f32>,
+    /// The layout at natural size, kept aside while `--text-shrink` has `layout` shrunk (so
+    /// `Some` exactly when `font_scale` is): intrinsic sizes are measured on it, and it is put
+    /// back when the text fits again. Its lines are not broken.
+    pub natural_layout: Option<Box<parley::layout::Layout<TextBrush>>>,
+    /// The factor the fit of the shrunk `layout` started from (see `text_shrink::next_scale`): a
+    /// fit that would start from the same factor would end on the same layout, so it is kept.
+    pub fit_start: Option<f32>,
 }
 
 impl TextLayout {

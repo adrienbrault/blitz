@@ -24,7 +24,9 @@ use crate::{
 /// Build the Parley layout of an inline formatting context into `text_layout`.
 ///
 /// `scale` is the display scale (layout units per CSS px). `font_scale` multiplies the size of
-/// the text in CSS px (see [`stylo_to_parley::style_scaled`]). Inline boxes are rebuilt with no
+/// the text in CSS px (see [`stylo_to_parley::style_scaled`]); it is `1.0` except when
+/// `--text-shrink` lays the context out again smaller, keeping the layout at natural size in
+/// `text_layout.natural_layout` (which a build at `1.0` drops). Inline boxes are rebuilt with no
 /// size, and the text indent is reset.
 pub(crate) fn build_inline_layout_into(
     nodes: &crate::NodeTree,
@@ -125,6 +127,13 @@ pub(crate) fn build_inline_layout_into(
     }
 
     text_layout.text = builder.build_into(&mut text_layout.layout);
+    if font_scale == 1.0 {
+        text_layout.font_scale = None;
+        text_layout.natural_layout = None;
+    } else {
+        text_layout.font_scale = Some(font_scale);
+    }
+    text_layout.fit_start = None;
     return;
 
     fn build_inline_layout_recursive(

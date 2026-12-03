@@ -1,5 +1,7 @@
+use std::sync::LazyLock;
+
 use blitz_traits::node_id::NodeId;
-use parley::{AlignmentOptions, BreakReason, IndentOptions};
+use parley::{AlignmentOptions, BreakReason, ContentWidths, IndentOptions, InlineBoxKind};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::values::specified::text::TextOverflowSide;
 use style::values::{
@@ -24,12 +26,18 @@ use taffy::{
 
 use stylo_taffy::StyleFlags;
 
+use super::build::build_inline_layout_into;
 use super::text_overflow::{self, Marker, TextOverflowLayout};
+use super::text_shrink::{self, Sample, TextShrink};
 use crate::BaseDocument;
 use crate::layout::LayoutPassState;
 use crate::layout::resolve_calc_value;
-use crate::node::TextBrush;
+use crate::node::{TextBrush, TextLayout};
 use crate::stylo_to_parley;
+
+/// The name of the `--text-shrink` custom property, interned once.
+static TEXT_SHRINK_NAME: LazyLock<style::Atom> =
+    LazyLock::new(|| style::Atom::from(text_shrink::PROPERTY));
 
 /// Subtract a child's margins from the definite axes of the available space it is laid out in.
 /// Taffy's convention is that the parent subtracts a child's margins from the available space
@@ -606,10 +614,24 @@ impl LayoutPassState<'_> {
             hanging: text_indent.hanging,
         };
         // Percentage indents do not contribute to intrinsic widths.
-        inline_layout.layout.set_text_indent(
-            text_indent.length.resolve(CSSPixelLength::new(0.0)).px() * scale,
-            indent_options,
-        );
+        let intrinsic_indent = text_indent.length.resolve(CSSPixelLength::new(0.0)).px() * scale;
+        inline_layout
+            .layout
+            .set_text_indent(intrinsic_indent, indent_options);
+
+        // `--text-shrink`: the content widths at natural size, which intrinsic sizing and the fit
+        // below start from. Nothing else happens when the property is unset.
+        let text_shrink = self.text_shrink(node_id);
+        let natural_widths = if text_shrink.is_some() {
+            Some(natural_content_widths(
+                &mut inline_layout,
+                (intrinsic_indent, indent_options),
+            ))
+        } else {
+            // The property no longer applies.
+            restore_natural_size(&mut inline_layout, (intrinsic_indent, indent_options));
+            None
+        };
 
         let pbw = container_pb.horizontal_components().sum() * scale;
         let width = known_dimensions
@@ -621,7 +643,29 @@ impl LayoutPassState<'_> {
                 // This is a little tricky as the size of the inline boxes may depend on whether we are sizing under
                 // and a min-content or max-content constraint. So if we want to compute both widths in one pass then
                 // we need to store both a min-content and max-content size on each box.
-                let content_sizes = inline_layout.layout.calculate_content_widths();
+                let content_sizes = match (natural_widths, text_shrink) {
+                    // Text that shrinks can be as narrow as its content at the minimum size (or
+                    // its widest inline box, which does not shrink), and text that is cut with a
+                    // "…" past it as narrow as the box allows. Its max-content width stays
+                    // natural, so a box that has room lets it grow back.
+                    (Some(natural), Some((shrink, min_scale))) => {
+                        let min = if shrink.ellipsis {
+                            0.0
+                        } else {
+                            let widest_box = inline_layout
+                                .layout
+                                .inline_boxes()
+                                .filter(|ibox| ibox.kind == InlineBoxKind::InFlow)
+                                .fold(0.0f32, |widest, ibox| widest.max(ibox.width));
+                            (natural.min * min_scale).max(widest_box)
+                        };
+                        ContentWidths {
+                            min,
+                            max: natural.max,
+                        }
+                    }
+                    _ => inline_layout.layout.calculate_content_widths(),
+                };
                 let min_content_width = content_sizes.min;
                 let max_content_width = content_sizes.max;
 
@@ -782,6 +826,26 @@ impl LayoutPassState<'_> {
         inline_layout
             .layout
             .set_text_indent(resolved_text_indent * scale, indent_options);
+
+        // `--text-shrink`: if the unbreakable content is wider than the box, lay the text out again
+        // smaller, before the lines are broken.
+        if let (Some((_, min_scale)), Some(natural)) = (text_shrink, natural_widths) {
+            let indent = (resolved_text_indent * scale, indent_options);
+            // A percentage indent counts now that the width is known.
+            let natural_min = if text_indent.length.has_percentage() {
+                natural_content_widths(&mut inline_layout, indent).min
+            } else {
+                natural.min
+            };
+            self.shrink_to_fit(
+                node_id,
+                &mut inline_layout,
+                natural_min,
+                width,
+                min_scale,
+                indent,
+            );
+        }
 
         // Content sized to fit exactly (e.g. shrink-to-fit) can end up a few ulps wider than
         // `width`: the width goes through round trips in CSS px, and the line breaker sums
@@ -1008,8 +1072,14 @@ impl LayoutPassState<'_> {
         // `text-overflow`: lines are final now, so find the ones to truncate and shape their
         // marker. Read from style here rather than at box construction so that a style-only
         // change (which relayouts without reconstructing) is honoured.
-        inline_layout.overflow =
-            self.compute_text_overflow(node_id, &inline_layout.layout, width, scale);
+        inline_layout.overflow = self.compute_text_overflow(
+            node_id,
+            &inline_layout.layout,
+            width,
+            scale,
+            inline_layout.font_scale.unwrap_or(1.0),
+            text_shrink.is_some_and(|(shrink, _)| shrink.ellipsis),
+        );
 
         // Parley lays out empty text as a single strut-height line (text-editor semantics),
         // but a line box containing no text, inline boxes or other in-flow content is a
@@ -1401,13 +1471,18 @@ fn f32_max(a: f32, b: f32) -> f32 {
 
 impl BaseDocument {
     /// The `text-overflow` record for an inline root whose lines were broken at `width` (layout
-    /// units), or `None` if no line needs a marker.
+    /// units), or `None` if no line needs a marker. `font_scale` is the factor `--text-shrink`
+    /// scaled its text by, which the marker is shaped at too. `force_ellipsis` (the `ellipsis`
+    /// keyword of `--text-shrink`) draws a "…" where `text-overflow` would not draw a marker:
+    /// in a box that doesn't clip its overflow, for `clip`, or in an anonymous flex/grid item.
     fn compute_text_overflow(
         &mut self,
         node_id: NodeId,
         layout: &parley::Layout<TextBrush>,
         width: f32,
         scale: f32,
+        font_scale: f32,
+        force_ellipsis: bool,
     ) -> Option<Box<TextOverflowLayout<TextBrush>>> {
         // The property belongs to the block container. For the anonymous block that wraps
         // inline content next to block siblings that is the parent; the anonymous wrappers
@@ -1420,19 +1495,14 @@ impl BaseDocument {
         };
         let styles: style::servo_arc::Arc<style::properties::ComputedValues> =
             (*self.nodes[owner_id].primary_styles()?).clone();
-        if owner_id != node_id
-            && !matches!(
+        let is_block_container = owner_id == node_id
+            || matches!(
                 styles.clone_display().inside(),
                 DisplayInside::Flow | DisplayInside::FlowRoot
-            )
-        {
-            return None;
-        }
+            );
 
         // Only boxes that clip their inline overflow get a marker.
-        if styles.get_box().overflow_x == style::values::computed::Overflow::Visible {
-            return None;
-        }
+        let clips = styles.get_box().overflow_x != style::values::computed::Overflow::Visible;
 
         // Only the inline-end marker is implemented. Stylo stores a single value as
         // `(clip, value)` with logical sides, and two values as physical `(left, right)`.
@@ -1444,9 +1514,15 @@ impl BaseDocument {
             &text_overflow.second
         };
         let marker_text = match end_side {
-            TextOverflowSide::Clip => return None,
-            TextOverflowSide::Ellipsis => "\u{2026}",
-            TextOverflowSide::String(s) => s.as_ref(),
+            _ if !is_block_container || !clips => None,
+            TextOverflowSide::Clip => None,
+            TextOverflowSide::Ellipsis => Some("\u{2026}"),
+            TextOverflowSide::String(s) => Some(s.as_ref()),
+        };
+        let marker_text = match marker_text {
+            Some(text) => text,
+            None if force_ellipsis => "\u{2026}",
+            None => return None,
         };
 
         let lines = text_overflow::overflowing_lines(layout, width);
@@ -1456,7 +1532,7 @@ impl BaseDocument {
 
         // The marker is styled by the block (css-overflow §5.2): shape it with the block's
         // Parley style, which also gives font fallback.
-        let parley_style = stylo_to_parley::style(owner_id, &styles);
+        let parley_style = stylo_to_parley::style_scaled(owner_id, &styles, font_scale);
         let mut marker_layout: parley::Layout<TextBrush> = parley::Layout::new();
         {
             let mut font_ctx = self.font_ctx.lock().unwrap();
@@ -1475,5 +1551,164 @@ impl BaseDocument {
             marker,
             lines,
         }))
+    }
+
+    /// The `--text-shrink` value of an inline root, with the smallest factor its text may be
+    /// scaled by. `None` when the property is unset, `none` or invalid.
+    ///
+    /// Read from the style the root's text is built with (an anonymous block's parent's, if it
+    /// has none), whose font size is the one the minimum applies to.
+    fn text_shrink(&self, node_id: NodeId) -> Option<(TextShrink, f32)> {
+        let node = &self.nodes[node_id];
+        let styles = node.primary_styles().or_else(|| {
+            node.parent
+                .and_then(|parent_id| self.nodes[parent_id].primary_styles())
+        })?;
+        let value = styles
+            .custom_properties()
+            .inherited
+            .get(&TEXT_SHRINK_NAME)?
+            .as_universal()?;
+        let shrink = text_shrink::parse(&value.css)?;
+        let font_size = styles.get_font().font_size.used_size.0.px();
+        Some((shrink, shrink.min_scale(font_size)))
+    }
+
+    /// Build the Parley layout of the inline root `node_id` again with its text scaled by
+    /// `font_scale` (less than `1`), keeping the layout at natural size aside: inline boxes take
+    /// their sizes from it, and the text `indent` (layout units) is applied, as a build resets
+    /// both.
+    fn shrink_inline_layout(
+        &mut self,
+        node_id: NodeId,
+        text_layout: &mut TextLayout,
+        font_scale: f32,
+        indent: (f32, IndentOptions),
+    ) {
+        let natural = text_layout
+            .natural_layout
+            .get_or_insert_with(|| Box::new(std::mem::take(&mut text_layout.layout)));
+        let boxes: Vec<_> = natural
+            .inline_boxes()
+            .map(|ibox| (ibox.width, ibox.height, ibox.baseline))
+            .collect();
+        {
+            let mut font_ctx = self.font_ctx.lock().unwrap();
+            build_inline_layout_into(
+                &self.nodes,
+                &mut self.layout_ctx,
+                &mut font_ctx,
+                text_layout,
+                self.viewport.scale(),
+                font_scale,
+                node_id,
+            );
+        }
+        for (index, (width, height, baseline)) in boxes.into_iter().enumerate() {
+            text_layout.layout.edit_inline_box(index, |ibox| {
+                ibox.width = width;
+                ibox.height = height;
+                ibox.baseline = baseline;
+            });
+        }
+        text_layout.layout.set_text_indent(indent.0, indent.1);
+    }
+
+    /// `--text-shrink`: lay the text of an inline root out at the size that fits `width`
+    /// (layout units), given its min-content width at natural size, or at natural size if that
+    /// fits. Stops at `min_scale`. `indent` (layout units) is the resolved text indent.
+    ///
+    /// The first factor is the one that would fit if text width were proportional to font size.
+    /// Up to [`text_shrink::MAX_PASSES`] rebuilds in all correct for what isn't (inline boxes,
+    /// optical sizes, hinting), each from the last two measurements. A fit that starts from the
+    /// factor the current layout started from ends on that layout, so it is kept as is.
+    fn shrink_to_fit(
+        &mut self,
+        node_id: NodeId,
+        text_layout: &mut TextLayout,
+        natural_min: f32,
+        width: f32,
+        min_scale: f32,
+        indent: (f32, IndentOptions),
+    ) {
+        let natural = Sample {
+            scale: 1.0,
+            width: natural_min,
+        };
+        let Some(start) = text_shrink::next_scale(natural, None, width, min_scale) else {
+            restore_natural_size(text_layout, indent);
+            return;
+        };
+        if text_layout.font_scale.is_some() && text_layout.fit_start == Some(start) {
+            return;
+        }
+        // The first correction goes through the natural size only when part of the width is
+        // inline boxes, which don't scale; text alone is closer to proportional to its size.
+        let has_inline_boxes = text_layout
+            .layout
+            .inline_boxes()
+            .any(|ibox| ibox.kind == InlineBoxKind::InFlow && ibox.width > 0.0);
+        let mut previous = has_inline_boxes.then_some(natural);
+        let mut font_scale = start;
+        self.shrink_inline_layout(node_id, text_layout, font_scale, indent);
+        for _ in 1..text_shrink::MAX_PASSES {
+            let current = Sample {
+                scale: font_scale,
+                width: text_layout.layout.calculate_content_widths().min,
+            };
+            let Some(next) = text_shrink::next_scale(current, previous, width, min_scale) else {
+                break;
+            };
+            previous = Some(current);
+            font_scale = next;
+            self.shrink_inline_layout(node_id, text_layout, font_scale, indent);
+        }
+        text_layout.fit_start = Some(start);
+    }
+}
+
+/// The content widths (layout units) of an inline root's text at natural size, with the text
+/// `indent` (layout units). While `--text-shrink` has the text shrunk, they are measured on the
+/// layout kept aside at natural size, after giving its inline boxes their current sizes, so that
+/// measuring never touches the layout that is painted.
+fn natural_content_widths(
+    text_layout: &mut TextLayout,
+    indent: (f32, IndentOptions),
+) -> ContentWidths {
+    let TextLayout {
+        layout,
+        natural_layout,
+        ..
+    } = text_layout;
+    let Some(natural) = natural_layout.as_deref_mut() else {
+        return layout.calculate_content_widths();
+    };
+    copy_inline_box_sizes(layout, natural);
+    natural.set_text_indent(indent.0, indent.1);
+    natural.calculate_content_widths()
+}
+
+/// Puts back the layout kept aside at natural size, if `--text-shrink` had the text shrunk,
+/// with the current inline box sizes and the text `indent` (layout units).
+fn restore_natural_size(text_layout: &mut TextLayout, indent: (f32, IndentOptions)) {
+    let Some(mut natural) = text_layout.natural_layout.take() else {
+        return;
+    };
+    copy_inline_box_sizes(&text_layout.layout, &mut natural);
+    natural.set_text_indent(indent.0, indent.1);
+    text_layout.layout = *natural;
+    text_layout.font_scale = None;
+    text_layout.fit_start = None;
+}
+
+/// Gives the inline boxes of `to`, a layout of the same content as `from`, their sizes in `from`.
+fn copy_inline_box_sizes(from: &parley::Layout<TextBrush>, to: &mut parley::Layout<TextBrush>) {
+    for (index, ibox) in from.inline_boxes().enumerate() {
+        let (width, height, baseline) = (ibox.width, ibox.height, ibox.baseline);
+        to.edit_inline_box(index, |ibox| {
+            ibox.width = width;
+            ibox.height = height;
+            ibox.baseline = baseline;
+        });
     }
 }
