@@ -442,28 +442,46 @@ pub(crate) fn style(
     span_id: NodeId,
     style: &stylo::ComputedValues,
 ) -> parley::TextStyle<'static, 'static, TextBrush> {
+    style_scaled(span_id, style, 1.0)
+}
+
+/// [`style()`] with every length that sizes text multiplied by `font_scale`: the font size (and
+/// with it the automatic `opsz` axis), letter and word spacing, an absolute line height and a
+/// `vertical-align` length. This is how `--text-shrink` lays text out smaller. Unlike the
+/// layout's display scale, it changes the text's size in CSS px.
+pub(crate) fn style_scaled(
+    span_id: NodeId,
+    style: &stylo::ComputedValues,
+    font_scale: f32,
+) -> parley::TextStyle<'static, 'static, TextBrush> {
     let font_styles = style.get_font();
     let itext_styles = style.get_inherited_text();
 
     // Convert font size and line height
-    let font_size = font_styles.font_size.used_size.0.px();
+    let unscaled_font_size = font_styles.font_size.used_size.0.px();
+    let font_size = unscaled_font_size * font_scale;
     let line_height = match font_styles.line_height {
         stylo::LineHeight::Normal => parley::LineHeight::NORMAL,
         stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
-        stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
+        stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px() * font_scale),
     };
-    let vertical_align = self::vertical_align(style);
+    let mut vertical_align = self::vertical_align(style);
+    if let parley::BaselineShift::Length(shift) = &mut vertical_align.shift {
+        *shift *= font_scale;
+    }
 
     let letter_spacing = itext_styles
         .letter_spacing
         .0
-        .resolve(Length::new(font_size))
-        .px();
+        .resolve(Length::new(unscaled_font_size))
+        .px()
+        * font_scale;
 
     let word_spacing = itext_styles
         .word_spacing
-        .resolve(Length::new(font_size))
-        .px();
+        .resolve(Length::new(unscaled_font_size))
+        .px()
+        * font_scale;
 
     // Convert Bold/Italic
     let font_weight = self::font_weight(font_styles.font_weight);
