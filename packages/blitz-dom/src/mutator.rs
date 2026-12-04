@@ -2133,6 +2133,39 @@ mod test {
         );
     }
 
+    #[test]
+    fn node_sheet_of_another_origin_goes_among_the_sheets_of_its_origin() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let root_id = document.root_node().id;
+        // html > [div, style, div.a]
+        let (first, target) = {
+            let mut m = document.mutate();
+            let html = m.create_element(qual_name!("html"), vec![]);
+            m.append_children(root_id, &[html]);
+            let first = div(&mut m, &[]);
+            m.append_children(html, &[first]);
+            append_style_elements(&mut m, html, &[".a { color: rgb(0, 0, 255) }"]);
+            let target = div(&mut m, &[("class", "a")]);
+            m.append_children(html, &[target]);
+            (first, target)
+        };
+
+        // A user-agent sheet for a node before the `<style>`: the stylist keeps each
+        // origin's sheets apart, so it can't go before the author sheet.
+        let sheet = document.make_stylesheet(
+            ".a { color: rgb(255, 0, 0); width: 5px }",
+            style::stylesheets::Origin::UserAgent,
+        );
+        document.add_stylesheet_for_node(sheet, first);
+        document.resolve(0.0);
+
+        assert_eq!(
+            document.resolved_style_value(target, "color"),
+            "rgb(0, 0, 255)"
+        );
+        assert_eq!(document.resolved_style_value(target, "width"), "5px");
+    }
+
     #[derive(Default)]
     struct RedrawShell {
         redraw_requests: AtomicUsize,

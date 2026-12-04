@@ -62,7 +62,7 @@ use style::{
     media_queries::MediaList,
     selector_parser::SnapshotMap,
     shared_lock::{SharedRwLock, StylesheetGuards},
-    stylesheets::{AllowImportRules, DocumentStyleSheet, Origin, Stylesheet},
+    stylesheets::{AllowImportRules, DocumentStyleSheet, Origin, Stylesheet, StylesheetInDocument},
     stylist::Stylist,
 };
 use style_dom::ElementState;
@@ -1322,16 +1322,23 @@ impl BaseDocument {
             Some(last) if !precedes(last) => self.stylesheet_owners.partition_point(precedes),
             _ => self.stylesheet_owners.len(),
         };
-        if let Some(next_owner) = self.stylesheet_owners.get(index) {
-            self.stylist.insert_stylesheet_before(
-                stylesheet,
-                self.nodes_to_stylesheet[next_owner].clone(),
-                &self.guard.read(),
-            )
-        } else {
-            self.stylist
-                .append_stylesheet(stylesheet, &self.guard.read())
+        // The stylist keeps each origin's sheets in a list of their own, so the sheet
+        // goes before the next one of its origin (author, unless an embedder added
+        // another origin's sheet through this method).
+        let guard = self.guard.read();
+        let origin = stylesheet.contents(&guard).origin;
+        let next_sheet = self.stylesheet_owners[index..]
+            .iter()
+            .map(|owner| &self.nodes_to_stylesheet[owner])
+            .find(|sheet| sheet.contents(&guard).origin == origin);
+        match next_sheet {
+            Some(next_sheet) => {
+                self.stylist
+                    .insert_stylesheet_before(stylesheet, next_sheet.clone(), &guard)
+            }
+            None => self.stylist.append_stylesheet(stylesheet, &guard),
         }
+        drop(guard);
         self.stylesheet_owners.insert(index, node_id);
     }
 
