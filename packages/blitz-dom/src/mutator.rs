@@ -1430,6 +1430,7 @@ impl<'doc> DocumentMutator<'doc> {
             .force_stylesheet_origins_dirty(OriginSet::all());
 
         self.doc.nodes_to_stylesheet.remove(&node_id);
+        self.doc.stylesheet_owners.retain(|id| *id != node_id);
         self.doc.stylesheet_generation += 1;
     }
 
@@ -1981,6 +1982,88 @@ mod test {
             mutator.remove_node(first_id);
         }
         assert_eq!(document.get_element_by_id("dup"), Some(second_id));
+    }
+
+    /// `<style>` elements with the given CSS, appended to `parent`
+    fn append_style_elements(
+        m: &mut DocumentMutator<'_>,
+        parent: NodeId,
+        sheets: &[&str],
+    ) -> Vec<NodeId> {
+        let mut styles = Vec::new();
+        for css in sheets {
+            let style = m.create_element(qual_name!("style"), vec![]);
+            let text = m.create_text_node(css);
+            m.append_children(style, &[text]);
+            m.append_children(parent, &[style]);
+            styles.push(style);
+        }
+        styles
+    }
+
+    #[test]
+    fn style_elements_cascade_in_tree_order_when_node_ids_are_reused() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let root_id = document.root_node().id;
+        let html = {
+            let mut m = document.mutate();
+            let html = m.create_element(qual_name!("html"), vec![]);
+            m.append_children(root_id, &[html]);
+            html
+        };
+
+        // Replace the content with two `<style>` elements and an element they both
+        // match with the same specificity, as `set_inner_html` would: the later wins.
+        let replace_content = |document: &mut BaseDocument| {
+            let mut m = document.mutate();
+            m.remove_and_drop_all_children(html);
+            let styles =
+                append_style_elements(&mut m, html, &[".a { width: 60px }", ".a { width: 20px }"]);
+            let target = div(&mut m, &[("class", "a")]);
+            m.append_children(html, &[target]);
+            drop(m);
+            document.resolve(0.0);
+            (styles, target)
+        };
+
+        let (styles, target) = replace_content(&mut document);
+        assert!(styles[0] < styles[1]);
+        assert_eq!(document.resolved_style_value(target, "width"), "20px");
+
+        let (styles, target) = replace_content(&mut document);
+        assert!(
+            styles[0] > styles[1],
+            "the dropped nodes' ids are reused, the last freed first"
+        );
+        assert_eq!(document.resolved_style_value(target, "width"), "20px");
+        assert_eq!(
+            document.stylesheet_owner_nodes().collect::<Vec<_>>(),
+            styles
+        );
+    }
+
+    #[test]
+    fn style_element_removed_before_the_flush_does_not_apply() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let root_id = document.root_node().id;
+        let target = {
+            let mut m = document.mutate();
+            let html = m.create_element(qual_name!("html"), vec![]);
+            m.append_children(root_id, &[html]);
+            let styles = append_style_elements(&mut m, html, &[".a { color: rgb(255, 0, 0) }"]);
+            let target = div(&mut m, &[("class", "a")]);
+            m.append_children(html, &[target]);
+            // Removed in the batch that inserted it, so before its sheet was added
+            m.remove_node(styles[0]);
+            target
+        };
+        document.resolve(0.0);
+
+        assert_eq!(
+            document.resolved_style_value(target, "color"),
+            "rgb(0, 0, 0)"
+        );
+        assert_eq!(document.stylesheet_owner_nodes().count(), 0);
     }
 
     #[derive(Default)]

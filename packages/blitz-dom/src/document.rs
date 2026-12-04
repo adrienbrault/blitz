@@ -35,7 +35,7 @@ use selectors::matching::QuirksMode;
 use smallvec::SmallVec;
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, Bound, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::str::FromStr;
@@ -303,6 +303,10 @@ pub struct BaseDocument {
     pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
     /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
     pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, DocumentStyleSheet>,
+    /// The keys of `nodes_to_stylesheet` in tree order, which is the order of the
+    /// author stylesheets in the stylist (so a later `<style>` wins the cascade).
+    /// Node ids don't give that order: they are reused once their node is dropped.
+    pub(crate) stylesheet_owners: Vec<NodeId>,
     /// Incremented whenever `nodes_to_stylesheet` changes (a stylesheet is
     /// added, replaced or removed), so that CSSOM wrappers can detect that
     /// their cached rule data is stale.
@@ -477,6 +481,7 @@ impl BaseDocument {
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
+            stylesheet_owners: Vec::new(),
             stylesheet_generation: 0,
             font_ctx,
             #[cfg(feature = "parallel-construct")]
@@ -1225,9 +1230,11 @@ impl BaseDocument {
     }
 
     /// Iterate over the author stylesheets (from `<style>` and `<link>` nodes)
-    /// currently associated with this document
+    /// currently associated with this document, in cascade (tree) order
     pub fn author_stylesheets(&self) -> impl Iterator<Item = &DocumentStyleSheet> {
-        self.nodes_to_stylesheet.values()
+        self.stylesheet_owners
+            .iter()
+            .map(|node_id| &self.nodes_to_stylesheet[node_id])
     }
 
     /// Iterate over the user-agent stylesheets currently associated with this document
@@ -1274,11 +1281,20 @@ impl BaseDocument {
     }
 
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
+        // A sheet only applies while its owner is in the document, which also gives it
+        // its place in the cascade. This one's owner left before the sheet was added (a
+        // `<style>` removed before the mutations were flushed, a `<link>` removed while
+        // loading); it is added again if the owner is re-inserted.
+        if !self.nodes[node_id].flags.is_in_document() {
+            return;
+        }
+
         let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
         self.stylesheet_generation += 1;
 
         if let Some(old) = old {
-            self.stylist.remove_stylesheet(old, &self.guard.read())
+            self.stylist.remove_stylesheet(old, &self.guard.read());
+            self.stylesheet_owners.retain(|id| *id != node_id);
         }
 
         // Fetch @font-face fonts
@@ -1297,23 +1313,22 @@ impl BaseDocument {
         let element = &mut self.nodes[node_id].element_data_mut().unwrap();
         element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
 
-        // TODO: Nodes could potentially get reused so ordering by node_id might be wrong.
-        let insertion_point = self
-            .nodes_to_stylesheet
-            .range((Bound::Excluded(node_id), Bound::Unbounded))
-            .next()
-            .map(|(_, sheet)| sheet);
-
-        if let Some(insertion_point) = insertion_point {
+        // Insert the sheet before the sheet of the first owner that follows this one in
+        // the tree. `stylesheet_owners` is in tree order, so that is a binary search.
+        let index = self
+            .stylesheet_owners
+            .partition_point(|&owner| self.compare_document_order(owner, node_id).is_lt());
+        if let Some(next_owner) = self.stylesheet_owners.get(index) {
             self.stylist.insert_stylesheet_before(
                 stylesheet,
-                insertion_point.clone(),
+                self.nodes_to_stylesheet[next_owner].clone(),
                 &self.guard.read(),
             )
         } else {
             self.stylist
                 .append_stylesheet(stylesheet, &self.guard.read())
         }
+        self.stylesheet_owners.insert(index, node_id);
     }
 
     pub fn handle_messages(&mut self) {

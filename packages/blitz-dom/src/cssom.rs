@@ -283,13 +283,10 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
 
 impl BaseDocument {
     /// The owner nodes (`<style>` / `<link>` elements) of the document's author
-    /// stylesheets (`document.styleSheets`).
-    ///
-    /// Ordered by node id, which matches document order for stylesheets
-    /// created while parsing (and is the order the stylist uses too, see
-    /// `add_stylesheet_for_node`).
+    /// stylesheets (`document.styleSheets`), in tree order, which is the order
+    /// the stylist cascades them in (see `add_stylesheet_for_node`).
     pub fn stylesheet_owner_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.nodes_to_stylesheet.keys().copied()
+        self.stylesheet_owners.iter().copied()
     }
 
     /// Whether `node_id` currently owns a stylesheet
