@@ -1331,6 +1331,29 @@ impl BaseDocument {
         self.stylesheet_owners.insert(index, node_id);
     }
 
+    /// Put the author stylesheets back in the tree order of their owners. Moving a node
+    /// within the document keeps the stylesheets of the `<style>`/`<link>` elements in
+    /// its subtree where they were, which may no longer be in that order.
+    pub(crate) fn sort_author_stylesheets(&mut self) {
+        let in_tree_order = self
+            .stylesheet_owners
+            .is_sorted_by(|a, b| self.compare_document_order(*a, *b).is_lt());
+        if in_tree_order {
+            return;
+        }
+
+        let mut owners = std::mem::take(&mut self.stylesheet_owners);
+        owners.sort_by(|a, b| self.compare_document_order(*a, *b));
+        let guard = self.guard.read();
+        for owner in &owners {
+            let sheet = &self.nodes_to_stylesheet[owner];
+            self.stylist.remove_stylesheet(sheet.clone(), &guard);
+            self.stylist.append_stylesheet(sheet.clone(), &guard);
+        }
+        drop(guard);
+        self.stylesheet_owners = owners;
+    }
+
     pub fn handle_messages(&mut self) {
         // Remove event Reciever from the Document so that we can process events
         // without holding a borrow to the Document

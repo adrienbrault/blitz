@@ -76,6 +76,10 @@ pub struct DocumentMutator<'doc> {
     /// Whether an element/attribute that affect animation status has been seen
     recompute_is_animating: bool,
 
+    /// Whether a node was moved within the document, which keeps the stylesheets of
+    /// the `<style>`/`<link>` elements in its subtree where they were in the cascade
+    moved_within_document: bool,
+
     /// Whether any mutation that affects rendered output has been performed
     mutations_occurred: bool,
 
@@ -107,6 +111,7 @@ impl DocumentMutator<'_> {
             style_nodes: HashSet::new(),
             form_nodes: HashSet::new(),
             recompute_is_animating: false,
+            moved_within_document: false,
             mutations_occurred: false,
             #[cfg(feature = "autofocus")]
             node_to_autofocus: None,
@@ -949,6 +954,8 @@ impl DocumentMutator<'_> {
                 self.process_added_subtree(child_id);
             } else if !new_parent_is_in_document && child_was_in_doc {
                 self.process_removed_subtree(child_id);
+            } else if new_parent_is_in_document {
+                self.moved_within_document = true;
             }
         }
 
@@ -1143,6 +1150,10 @@ impl<'doc> DocumentMutator<'doc> {
         if let Some(id) = self.title_node {
             let title = self.doc.nodes[id].text_content();
             self.doc.shell_provider.set_window_title(title);
+        }
+
+        if mem::take(&mut self.moved_within_document) {
+            self.doc.sort_author_stylesheets();
         }
 
         // Add/Update inline stylesheets (<style> elements)
@@ -2064,6 +2075,57 @@ mod test {
             "rgb(0, 0, 0)"
         );
         assert_eq!(document.stylesheet_owner_nodes().count(), 0);
+    }
+
+    #[test]
+    fn moving_a_style_element_moves_its_sheet_in_the_cascade() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let root_id = document.root_node().id;
+        // html > [wrapper > style(60px), style(20px), div.a]
+        let (wrapper, styles, target) = {
+            let mut m = document.mutate();
+            let html = m.create_element(qual_name!("html"), vec![]);
+            m.append_children(root_id, &[html]);
+            let wrapper = div(&mut m, &[]);
+            m.append_children(html, &[wrapper]);
+            let mut styles = append_style_elements(&mut m, wrapper, &[".a { width: 60px }"]);
+            styles.extend(append_style_elements(&mut m, html, &[".a { width: 20px }"]));
+            let target = div(&mut m, &[("class", "a")]);
+            m.append_children(html, &[target]);
+            (wrapper, styles, target)
+        };
+        document.resolve(0.0);
+        assert_eq!(document.resolved_style_value(target, "width"), "20px");
+
+        let mut move_and_check =
+            |move_nodes: &dyn Fn(&mut DocumentMutator<'_>), width: &str, owners: [NodeId; 2]| {
+                move_nodes(&mut document.mutate());
+                document.resolve(0.0);
+                assert_eq!(document.resolved_style_value(target, "width"), width);
+                assert_eq!(
+                    document.stylesheet_owner_nodes().collect::<Vec<_>>(),
+                    owners
+                );
+            };
+
+        // The `<style>` itself after the other one, then back into its wrapper
+        let first_after_second = [styles[1], styles[0]];
+        move_and_check(
+            &|m| m.insert_nodes_after(styles[1], &[styles[0]]),
+            "60px",
+            first_after_second,
+        );
+        move_and_check(
+            &|m| m.append_children(wrapper, &[styles[0]]),
+            "20px",
+            [styles[0], styles[1]],
+        );
+        // Its wrapper after the other `<style>`
+        move_and_check(
+            &|m| m.insert_nodes_after(target, &[wrapper]),
+            "60px",
+            first_after_second,
+        );
     }
 
     #[derive(Default)]
