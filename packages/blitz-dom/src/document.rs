@@ -1314,10 +1314,14 @@ impl BaseDocument {
         element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
 
         // Insert the sheet before the sheet of the first owner that follows this one in
-        // the tree. `stylesheet_owners` is in tree order, so that is a binary search.
-        let index = self
-            .stylesheet_owners
-            .partition_point(|&owner| self.compare_document_order(owner, node_id).is_lt());
+        // the tree. `stylesheet_owners` is in tree order, so that is a binary search,
+        // after checking the last owner: sheets mostly come in tree order (the mutator
+        // flushes `<style>` elements in the order they were inserted).
+        let precedes = |owner: &NodeId| self.compare_document_order(*owner, node_id).is_lt();
+        let index = match self.stylesheet_owners.last() {
+            Some(last) if !precedes(last) => self.stylesheet_owners.partition_point(precedes),
+            _ => self.stylesheet_owners.len(),
+        };
         if let Some(next_owner) = self.stylesheet_owners.get(index) {
             self.stylist.insert_stylesheet_before(
                 stylesheet,

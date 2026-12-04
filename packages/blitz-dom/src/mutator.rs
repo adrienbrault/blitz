@@ -70,7 +70,9 @@ pub struct DocumentMutator<'doc> {
 
     // Tracked nodes for deferred processing when mutations have completed
     title_node: Option<NodeId>,
-    style_nodes: HashSet<NodeId>,
+    /// In the order they were inserted or changed (tree order while parsing, which
+    /// lets their sheets be appended without searching for their place)
+    style_nodes: Vec<NodeId>,
     form_nodes: HashSet<NodeId>,
 
     /// Whether an element/attribute that affect animation status has been seen
@@ -108,7 +110,7 @@ impl DocumentMutator<'_> {
             doc,
             eager_op_queue: Vec::new(),
             title_node: None,
-            style_nodes: HashSet::new(),
+            style_nodes: Vec::new(),
             form_nodes: HashSet::new(),
             recompute_is_animating: false,
             moved_within_document: false,
@@ -1157,8 +1159,11 @@ impl<'doc> DocumentMutator<'doc> {
         }
 
         // Add/Update inline stylesheets (<style> elements)
-        for id in self.style_nodes.drain() {
-            self.doc.process_style_element(id);
+        let mut seen = HashSet::new();
+        for id in self.style_nodes.drain(..) {
+            if seen.insert(id) {
+                self.doc.process_style_element(id);
+            }
         }
 
         for id in self.form_nodes.drain() {
@@ -1236,7 +1241,7 @@ impl<'doc> DocumentMutator<'doc> {
             match tag {
                 "title" => self.title_node = Some(node_id),
                 "style" => {
-                    self.style_nodes.insert(node_id);
+                    self.style_nodes.push(node_id);
                 }
                 _ if has_custom_widget => {}
                 "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
@@ -1358,7 +1363,7 @@ impl<'doc> DocumentMutator<'doc> {
         match tag_name.as_ref() {
             "title" => self.title_node = Some(node_id),
             "style" => {
-                self.style_nodes.insert(node_id);
+                self.style_nodes.push(node_id);
             }
             _ => {}
         }
